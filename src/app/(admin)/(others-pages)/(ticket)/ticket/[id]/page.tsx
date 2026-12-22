@@ -39,7 +39,10 @@ import {
 } from "lucide-react";
 
 import TicketMetaPanel from "@/components/tickets/ticket-details/TicketMetaPanel";
-import TicketChat from "@/components/tickets/ticket-details/TicketChat";
+import TicketChat, {
+  type ChatAttachment,
+  type SendExtras,
+} from "@/components/tickets/ticket-details/TicketChat";
 import TicketActivityTrail, {
   ActivityItem,
   ActivityStatus,
@@ -239,6 +242,61 @@ async function postJson(url: string, body: Record<string, unknown>) {
   }
 }
 
+/** A message with files or people copied goes as a form; the server takes both. */
+async function postMessageForm(
+  ticketId: string,
+  text: string,
+  onlineUserIds: string[],
+  extras: SendExtras
+) {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) return { ok: false, error: "Your session has expired. Sign in again." };
+
+  const form = new FormData();
+  form.append("ticket_id", ticketId);
+  form.append("message", text);
+  onlineUserIds.forEach((uid) => form.append("online_user_ids", uid));
+  extras.cc.forEach((address) => form.append("cc", address));
+  extras.files.forEach((file) => form.append("files", file));
+  try {
+    const res = await fetch("/api/tickets/message", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${session.access_token}` },
+      body: form,
+    });
+    if (res.ok) return { ok: true, error: null };
+    const result = await res.json().catch(() => null);
+    return { ok: false, error: (result?.error as string | undefined) ?? null };
+  } catch {
+    return { ok: false, error: null };
+  }
+}
+
+/** Files kept under a message carry its id in their path. */
+function groupByMessage(rows: (ChatAttachment & { file_path: string })[]) {
+  const out: Record<string, ChatAttachment[]> = {};
+  for (const { file_path, ...file } of rows) {
+    const messageId = /\/messages\/([0-9a-f-]{36})\//i.exec(file_path)?.[1];
+    if (messageId) (out[messageId] ??= []).push(file);
+  }
+  return out;
+}
+
+async function openAttachment(file: ChatAttachment) {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) return void toast.error("Your session has expired. Sign in again.");
+  try {
+    const res = await fetch(`/api/tickets/attachment?id=${encodeURIComponent(file.id)}`, {
+      headers: { Authorization: `Bearer ${session.access_token}` },
+    });
+    const result = await res.json().catch(() => null);
+    if (!res.ok || !result?.url) throw new Error(result?.error);
+    window.open(result.url as string, "_blank", "noopener");
+  } catch (err) {
+    toast.error((err as Error).message || `Couldn't open ${file.file_name}`);
+  }
+}
+
 /* -----------------------------------
    Page
 ----------------------------------- */
@@ -248,6 +306,7 @@ export default function TicketDetailsPage() {
 
   const [ticket, setTicket] = React.useState<Ticket | null>(null);
   const [messages, setMessages] = React.useState<Message[]>([]);
+  const [attachmentsByMessage, setAttachmentsByMessage] = React.useState<Record<string, ChatAttachment[]>>({});
   const [userId, setUserId] = React.useState<string | null>(null);
   const [role, setRole] = React.useState<Role | null>(null);
   const [myTenantId, setMyTenantId] = React.useState<string | null>(null);
@@ -285,6 +344,7 @@ export default function TicketDetailsPage() {
       { data: roleData },
       { data: assignmentData },
       { data: activityData },
+      { data: attachmentData },
     ] = await Promise.all([
       supabase.from("tickets").select("*").eq("id", id).maybeSingle(),
       supabase
@@ -307,6 +367,10 @@ export default function TicketDetailsPage() {
         .select("*")
         .eq("ticket_id", id)
         .order("created_at"),
+      supabase
+        .from("ticket_attachments")
+        .select("id, file_name, file_size, file_path")
+        .eq("ticket_id", id),
     ]);
 
     const currentRole: Role = roleData?.role ?? "user";
@@ -319,6 +383,7 @@ export default function TicketDetailsPage() {
 
     setTicket(ticketData);
     setMessages(chatData ?? []);
+    setAttachmentsByMessage(groupByMessage(attachmentData ?? []));
     setRole(currentRole);
     setMyTenantId(roleData?.tenant_id ?? null);
 
@@ -540,7 +605,7 @@ export default function TicketDetailsPage() {
     ])
   );
 
-  const chatReadOnlyMessage = can.canChat
+  const chatReadOnlyMessage = can.canWrite
     ? undefined
     : ticket.assignee
       ? `View only. This ticket is assigned to ${assigneeName ?? "another engineer"}; only they can reply.`
@@ -767,21 +832,42 @@ export default function TicketDetailsPage() {
             otherUser={otherProfile}
             participants={chatParticipants}
             activityItems={activityItems}
-            readOnly={!can.canChat}
+            readOnly={!can.canWrite}
             readOnlyMessage={chatReadOnlyMessage}
-            onSend={async (text, onlineUserIds) => {
-              if (!can.canChat) return false;
-              // The server checks this person may still write (requester or the
-              // CURRENT assignee) and notifies the other side.
-              const { ok, error } = await postJson("/api/tickets/message", {
-                ticket_id: id,
-                message: text,
-                online_user_ids: onlineUserIds,
-              });
+            attachmentsByMessage={attachmentsByMessage}
+            onOpenAttachment={openAttachment}
+            canFinish={can.canCloseOrHold}
+            onSend={async (text, onlineUserIds, extras) => {
+              if (!can.canWrite) return false;
+              // The server checks this person may still write (requester, the
+              // CURRENT assignee, or an admin) and notifies the other side.
+              const plain = extras.files.length === 0 && extras.cc.length === 0;
+              const { ok, error } = plain
+                ? await postJson("/api/tickets/message", {
+                    ticket_id: id,
+                    message: text,
+                    online_user_ids: onlineUserIds,
+                  })
+                : await postMessageForm(id, text, onlineUserIds, extras);
               if (!ok) {
                 toast.error(error ?? "Failed to send message");
                 await loadData(); // e.g. the ticket was transferred meanwhile
                 return false;
+              }
+              if (!plain) {
+                toast.success(extras.cc.length > 0 ? "Message sent and emailed" : "Message sent");
+                await loadData(); // show the files under the message
+              }
+              if (extras.kind === "task" && can.canCloseOrHold) {
+                // The same close as the Close button, with the message as its comment
+                const closed = await postJson("/api/tickets/status", {
+                  ticket_id: id,
+                  status: "closed",
+                  comment: text,
+                });
+                if (closed.ok) toast.success("Message sent and ticket closed");
+                else toast.error(closed.error ?? "The message was sent, but the ticket could not be closed");
+                await loadData();
               }
               return true;
             }}

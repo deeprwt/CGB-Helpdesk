@@ -59,6 +59,10 @@ type SendTicketEmailParams = {
   ticketUrl?: string
   audience?: EmailAudience
   details?: TicketEmailDetails
+  /** People copied on the email */
+  cc?: string[]
+  /** Files sent with it */
+  attachments?: { filename: string; content: Buffer; contentType?: string }[]
 }
 
 /** Escape user-typed text before it goes into the HTML email. */
@@ -458,8 +462,10 @@ export async function sendTicketEmail(params: SendTicketEmailParams): Promise<vo
   await transporter.sendMail({
     from: `"CGB Solutions Helpdesk" <${process.env.SMTP_FROM ?? process.env.SMTP_USER}>`,
     to: params.to,
+    ...(params.cc && params.cc.length > 0 ? { cc: params.cc } : {}),
     subject: details.subject,
     html: buildEmailHtml(params),
+    ...(params.attachments && params.attachments.length > 0 ? { attachments: params.attachments } : {}),
   })
 }
 

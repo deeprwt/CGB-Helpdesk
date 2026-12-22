@@ -15,6 +15,14 @@ import {
 } from "@/components/ui/card"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Textarea } from "@/components/ui/textarea"
+import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import {
   Collapsible,
@@ -36,6 +44,9 @@ import {
   Lock,
   MessageSquare,
   Users,
+  FileText,
+  UserPlus,
+  X,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import type { ActivityItem } from "./TicketActivityTrail"
@@ -58,6 +69,28 @@ type Message = {
   created_at: string
 }
 
+/** A file kept on the ticket under one message */
+export type ChatAttachment = { id: string; file_name: string; file_size: number }
+
+/** What a message carries besides its text */
+export type SendExtras = {
+  files: File[]
+  /** Email addresses copied on the message */
+  cc: string[]
+  /** "task": send it, then close the ticket with it */
+  kind: "conversation" | "task"
+}
+
+const MAX_FILES = 5
+const ACCEPT =
+  ".pdf,.png,.jpg,.jpeg,.gif,.webp,.txt,.csv,.zip,.doc,.docx,.xls,.xlsx,.msg,.eml"
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 type Props = {
   ticketId: string
   /** Display reference, e.g. INC0001012 */
@@ -68,13 +101,19 @@ type Props = {
   currentUser: Profile
   otherUser: Profile
   /** Save the message; `onlineUserIds` are the people viewing this ticket now. Return false if it failed. */
-  onSend: (message: string, onlineUserIds: string[]) => Promise<boolean | void>
+  onSend: (message: string, onlineUserIds: string[], extras: SendExtras) => Promise<boolean | void>
   activityItems?: ActivityItem[]
   /** Show the conversation without the message box (people not working on the ticket) */
   readOnly?: boolean
   readOnlyMessage?: React.ReactNode
   /** Everyone who wrote on the ticket, by user id, so each message shows its real sender */
   participants?: Record<string, Profile>
+  /** Files under each message, by message id */
+  attachmentsByMessage?: Record<string, ChatAttachment[]>
+  /** Open (download) one file */
+  onOpenAttachment?: (attachment: ChatAttachment) => void
+  /** Whether "Task (send and close)" may be chosen: the engineer who can close the ticket */
+  canFinish?: boolean
 }
 
 /* -----------------------------------
@@ -126,8 +165,18 @@ export default function TicketChat({
   readOnly = false,
   readOnlyMessage,
   participants,
+  attachmentsByMessage,
+  onOpenAttachment,
+  canFinish = false,
 }: Props) {
   const [text, setText] = React.useState("")
+  const [kind, setKind] = React.useState<SendExtras["kind"]>("conversation")
+  const [files, setFiles] = React.useState<File[]>([])
+  const [showCc, setShowCc] = React.useState(false)
+  const [cc, setCc] = React.useState("")
+  const [sending, setSending] = React.useState(false)
+  const [fileError, setFileError] = React.useState<string | null>(null)
+  const pickerRef = React.useRef<HTMLInputElement>(null)
   const [onlineUsers, setOnlineUsers] = React.useState<string[]>([])
   const [showActivity, setShowActivity] = React.useState(false)
   const bottomRef = React.useRef<HTMLDivElement>(null)
@@ -185,17 +234,38 @@ export default function TicketChat({
 
   const isOtherOnline = onlineUsers.includes(otherUser.id)
 
+  const addFiles = (picked: File[]) => {
+    const next = [...files, ...picked]
+    setFileError(next.length > MAX_FILES ? `Attach at most ${MAX_FILES} files.` : null)
+    setFiles(next.slice(0, MAX_FILES))
+  }
+
   const handleSend = async () => {
-    if (readOnly || !text.trim()) return
+    if (readOnly || sending || !text.trim()) return
     const msg = text
+    const extras: SendExtras = {
+      files,
+      cc: showCc ? cc.split(/[\s,;]+/).filter(Boolean) : [],
+      kind: canFinish ? kind : "conversation",
+    }
     setText("")
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto"
     }
     // The server saves the message and notifies the other side (requester <->
     // current assignee) unless they are viewing this ticket right now.
-    const sent = await onSend(msg, onlineUsers)
-    if (sent === false) setText((current) => current || msg) // keep the text so it isn't lost
+    setSending(true)
+    const sent = await onSend(msg, onlineUsers, extras)
+    setSending(false)
+    if (sent === false) {
+      setText((current) => current || msg) // keep the text so it isn't lost
+      return
+    }
+    setFiles([])
+    setCc("")
+    setShowCc(false)
+    setKind("conversation")
+    setFileError(null)
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -429,6 +499,26 @@ export default function TicketChat({
                           {msg.message}
                         </div>
 
+                        {(attachmentsByMessage?.[msg.id] ?? []).length > 0 && (
+                          <div className={cn("mt-1.5 flex flex-wrap gap-1.5", isMine ? "justify-end" : "justify-start")}>
+                            {attachmentsByMessage![msg.id].map((file) => (
+                              <Button
+                                key={file.id}
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 max-w-[16rem] gap-1.5 rounded-lg px-2 text-xs"
+                                onClick={() => onOpenAttachment?.(file)}
+                                title={`Download ${file.file_name}`}
+                              >
+                                <Paperclip className="h-3 w-3 shrink-0" />
+                                <span className="truncate">{file.file_name}</span>
+                                <span className="shrink-0 text-gray-400">{formatBytes(file.file_size)}</span>
+                              </Button>
+                            ))}
+                          </div>
+                        )}
+
                         {isLastInGroup && (
                           <span className="mt-1 px-1 text-[10px] text-gray-400 dark:text-gray-500">
                             {formatTime(msg.created_at)}
@@ -456,6 +546,75 @@ export default function TicketChat({
         </CardFooter>
       ) : (
       <CardFooter className="flex-col items-stretch gap-1.5 border-t border-gray-100 py-4 dark:border-white/10 [.border-t]:pt-4">
+        <Select
+          value={kind}
+          disabled={sending}
+          onValueChange={(value) => setKind(value === "task" ? "task" : "conversation")}
+        >
+          <SelectTrigger aria-label="Type of message" className="mb-1 h-9 w-full rounded-xl sm:w-64">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="conversation">Conversation</SelectItem>
+            <SelectItem value="task" disabled={!canFinish}>
+              Task (send and close ticket)
+            </SelectItem>
+          </SelectContent>
+        </Select>
+
+        {files.length > 0 && (
+          <ul className="mb-1 grid gap-1.5">
+            {files.map((file, index) => (
+              <li
+                key={`${file.name}-${index}`}
+                className="flex items-center gap-2 rounded-xl border border-gray-200 py-1 pr-1 pl-3 text-xs dark:border-white/10"
+              >
+                <FileText className="h-3.5 w-3.5 shrink-0 text-gray-400" />
+                <span className="min-w-0 truncate">{file.name}</span>
+                <span className="shrink-0 text-gray-400 tabular-nums">{formatBytes(file.size)}</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="ml-auto h-6 w-6"
+                  aria-label={`Remove ${file.name}`}
+                  disabled={sending}
+                  onClick={() => setFiles(files.filter((_, at) => at !== index))}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {showCc && (
+          <Input
+            aria-label="CC"
+            value={cc}
+            disabled={sending}
+            onChange={(e) => setCc(e.target.value)}
+            placeholder="CC: name@company.com, another@company.com"
+            className="mb-1 h-9 rounded-xl text-sm"
+          />
+        )}
+
+        {fileError && <p className="px-1 text-xs text-red-600 dark:text-red-400">{fileError}</p>}
+
+        <input
+          ref={pickerRef}
+          type="file"
+          multiple
+          accept={ACCEPT}
+          className="hidden"
+          aria-label="Upload files"
+          onChange={(e) => {
+            addFiles(Array.from(e.target.files ?? []))
+            // So the same file can be chosen again after it is removed
+            e.target.value = ""
+          }}
+        />
+
         <div className="flex items-end gap-2 rounded-2xl border border-gray-200 bg-gray-50/70 p-2 transition-colors focus-within:border-brand-300 focus-within:ring-[3px] focus-within:ring-brand-500/10 dark:border-white/10 dark:bg-white/[0.03] dark:focus-within:border-brand-500/40">
           <Tooltip>
             <TooltipTrigger asChild>
@@ -464,13 +623,14 @@ export default function TicketChat({
                 variant="ghost"
                 size="icon"
                 className="shrink-0 rounded-xl text-gray-500 hover:bg-gray-100 hover:text-gray-700 dark:text-gray-400 dark:hover:bg-white/10 dark:hover:text-gray-200"
-                aria-label="Attach file (coming soon)"
-                onClick={() => {}}
+                aria-label="Upload files"
+                disabled={sending || files.length >= MAX_FILES}
+                onClick={() => pickerRef.current?.click()}
               >
                 <Paperclip className="h-4 w-4" />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>Attach file (coming soon)</TooltipContent>
+            <TooltipContent>Upload files (up to {MAX_FILES})</TooltipContent>
           </Tooltip>
 
           <Textarea
@@ -492,7 +652,7 @@ export default function TicketChat({
             type="button"
             size="icon"
             onClick={handleSend}
-            disabled={!text.trim()}
+            disabled={!text.trim() || sending}
             className="shrink-0 rounded-xl hover:translate-y-0"
             aria-label="Send message"
           >
@@ -500,9 +660,23 @@ export default function TicketChat({
           </Button>
         </div>
 
-        <p className="px-1 text-[10px] text-gray-400 select-none dark:text-gray-500">
-          Enter to send · Shift+Enter for new line
-        </p>
+        <div className="flex items-center gap-2 px-1">
+          {!showCc && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1.5 px-2 text-xs text-gray-500"
+              disabled={sending}
+              onClick={() => setShowCc(true)}
+            >
+              <UserPlus className="h-3.5 w-3.5" /> Add CC
+            </Button>
+          )}
+          <p className="ml-auto text-[10px] text-gray-400 select-none dark:text-gray-500">
+            {kind === "task" ? "Enter sends and closes the ticket" : "Enter to send"} · Shift+Enter for new line
+          </p>
+        </div>
       </CardFooter>
       )}
     </Card>

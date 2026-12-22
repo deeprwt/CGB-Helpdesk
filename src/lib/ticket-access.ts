@@ -8,6 +8,8 @@
  * - An unassigned ticket must be acquired first.
  * - The assigned engineer, or an admin, can transfer (escalate) it to someone else.
  * - The requester can always see and reply on their own ticket.
+ * - An admin of the ticket's tenant may also write in its conversation (with
+ *   files and people copied), without taking the ticket over.
  */
 
 export const STAFF_ROLES = ["engineer", "admin", "superadmin"] as const
@@ -41,6 +43,8 @@ export type TicketPermissions = {
   canTransfer: boolean
   /** Write in the ticket conversation */
   canChat: boolean
+  /** Write in the conversation, files and copies included: `canChat`, or an admin of the tenant */
+  canWrite: boolean
   /** IT team member looking at a ticket that is not theirs */
   viewOnly: boolean
 }
@@ -66,6 +70,7 @@ export function ticketPermissions(
     canReopen: (isAssignee || admin) && pausedOrDone,
     canTransfer: !!ticket.assignee && status !== "closed" && (isAssignee || admin),
     canChat: isRequester || isAssignee,
+    canWrite: isRequester || isAssignee || admin,
     viewOnly: staff && !isAssignee && !isRequester,
   }
 }
